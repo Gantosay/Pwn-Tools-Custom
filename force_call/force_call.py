@@ -26,10 +26,10 @@ Examples:
     # Call it with a string argument (written into the child's own memory)
     ./force_call.py ./chall --function backdoor --args "/bin/sh"
 
-    # Break at a specific symbol instead of the default (the ELF entry
-    # point / _start) before redirecting — useful to let some of the
-    # program's own setup run first
-    ./force_call.py ./chall --function win --break-at main
+    # By default, the breakpoint is main() (falling back to the raw ELF
+    # entry point only if main() can't be resolved). Override it with
+    # --break-at if you want to stop somewhere else instead
+    ./force_call.py ./chall --function win --break-at _start
 """
 
 import argparse
@@ -187,7 +187,9 @@ def main():
     parser.add_argument("--args", default="", help="comma-separated arguments, e.g. 1,2,/bin/sh")
     parser.add_argument("--break-at", default=None,
                          help="symbol or hex address to stop at before redirecting "
-                              "(default: the ELF entry point / _start)")
+                              "(default: main(), falling back to the ELF entry point "
+                              "/ _start if main() can't be resolved, e.g. on a "
+                              "stripped binary)")
     parser.add_argument("--timeout", type=float, default=5.0,
                          help="seconds to wait for the child's output before giving up")
     ns = parser.parse_args()
@@ -205,8 +207,23 @@ def main():
         link_addr = int(ns.address, 16)
 
     # Resolve where to break, in link-time terms.
+    #
+    # Prefer main() as the default breakpoint over the raw ELF entry point.
+    # Redirecting execution before __libc_start_main finishes its own setup
+    # (TLS initialization, stdio/locale setup) has been observed, on some
+    # glibc builds, to silently break calls like printf inside the target
+    # function -- no crash message, just missing output. By the time main()
+    # is reached, that setup is guaranteed complete. Entry-point redirection
+    # remains available as an explicit choice (--break-at _start) or as a
+    # fallback for stripped binaries where main() can't be resolved by name.
     if ns.break_at is None:
-        break_link_addr = e_entry
+        break_link_addr = resolve_symbol(binary, "main")
+        if break_link_addr is None:
+            print("[!] warning: could not resolve 'main' (stripped binary?); "
+                  "falling back to the ELF entry point. If the target function's "
+                  "own output comes up empty, try passing an explicit "
+                  "--break-at 0x... further into the program's startup.")
+            break_link_addr = e_entry
     elif ns.break_at.startswith("0x"):
         break_link_addr = int(ns.break_at, 16)
     else:
